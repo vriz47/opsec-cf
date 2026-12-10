@@ -1,0 +1,21 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "opsec-cf",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-10",
+  "containers": [
+    {
+      "class_name": "OpsecContainer",
+      "image": "docker.io/library/python:3.12-slim",
+      "max_instances": 1
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "OPSEC", "class_name": "OpsecContainer" }
+    ]
+  },
+  "exports": {
+    "OpsecContainer": { "type": "durable-object", "storage": "sqlite" }
+  }
+}
