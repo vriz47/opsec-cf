@@ -1,0 +1,126 @@
+{
+  "version": 2,
+  "listen": {
+    "socks": "127.0.0.1:9051",
+    "http": "127.0.0.1:9052",
+    "dns": "127.0.0.1:5353"
+  },
+  "tor": {
+    "socks": "127.0.0.1:19050",
+    "control": "127.0.0.1:19051",
+    "data": "run/tor",
+    "geo_port_base": 19061,
+    "geo_control_base": 19161
+  },
+  "geo": {
+    "countries": [
+      "us",
+      "de"
+    ],
+    "strict": true,
+    "rotate_on_connection": true,
+    "rotate_seconds": 1800
+  },
+  "route": {
+    "active": "pinde",
+    "routes": {
+      "default": {
+        "hops": [
+          {
+            "type": "torlane",
+            "country": "auto"
+          }
+        ]
+      },
+      "sgpin": {
+        "hops": [
+          {
+            "type": "socks5",
+            "host": "127.0.0.1",
+            "port": 19061,
+            "name": "socks:127.0.0.1:19061"
+          }
+        ]
+      },
+      "sgp": {
+        "hops": [
+          {
+            "type": "socks5",
+            "host": "127.0.0.1",
+            "port": 19061,
+            "name": "socks:127.0.0.1:19061"
+          }
+        ]
+      },
+      "depin": {
+        "hops": [
+          {
+            "type": "socks5",
+            "host": "127.0.0.1",
+            "port": 19062,
+            "name": "socks:127.0.0.1:19062"
+          }
+        ]
+      },
+      "idproxy": {
+        "hops": [
+          {
+            "type": "torlane",
+            "country": "de",
+            "name": "tor:de"
+          },
+          {
+            "type": "socks5",
+            "host": "103.119.60.219",
+            "port": 1080,
+            "name": "socks:103.119.60.219:1080"
+          }
+        ]
+      },
+      "lk": {
+        "hops": [
+          {
+            "type": "socks5",
+            "host": "103.124.172.134",
+            "port": 1080,
+            "name": "socks:103.124.172.134:1080"
+          }
+        ]
+      },
+      "pinde": {
+        "hops": [
+          {
+            "type": "socks5",
+            "host": "127.0.0.1",
+            "port": 19061,
+            "name": "socks:127.0.0.1:19061"
+          }
+        ]
+      }
+    }
+  },
+  "doh": {
+    "endpoint": "https://cloudflare-dns.com/dns-query"
+  },
+  "browser": {
+    "lang": "en-US",
+    "tz": "UTC"
+  },
+  "killswitch": {
+    "minutes": 20
+  },
+  "pool": {
+    "file": "etc/pool.json",
+    "sources": [
+      "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=socks5&proxy_format=ipport&format=text",
+      "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt",
+      "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt",
+      "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt"
+    ],
+    "probe": {
+      "url": "http://ip-api.com/json?fields=status,countryCode,proxy,hosting,query",
+      "timeout": 9,
+      "workers": 12
+    }
+  }
+}

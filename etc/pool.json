@@ -1,0 +1,82 @@
+{
+  "updated": 1796493752,
+  "proxies": [
+    {
+      "host": "103.124.172.134",
+      "port": 1080,
+      "cc": "in",
+      "ms": 3608,
+      "anonymity": true,
+      "hosting": false,
+      "exit": "103.124.172.134",
+      "score": 280,
+      "seen": 1795157437
+    },
+    {
+      "host": "103.119.1.160",
+      "port": 5555,
+      "cc": "hk",
+      "ms": 5591,
+      "anonymity": true,
+      "hosting": true,
+      "exit": "103.119.1.160",
+      "score": 220,
+      "seen": 1795157433
+    },
+    {
+      "host": "101.53.238.37",
+      "port": 1080,
+      "cc": "pk",
+      "ms": 5241,
+      "anonymity": false,
+      "hosting": false,
+      "exit": "101.53.238.37",
+      "score": 160,
+      "seen": 1795157385
+    },
+    {
+      "host": "102.69.146.59",
+      "port": 7080,
+      "cc": "ng",
+      "ms": 7681,
+      "anonymity": false,
+      "hosting": false,
+      "exit": "102.69.146.59",
+      "score": 160,
+      "seen": 1795157416
+    },
+    {
+      "host": "103.110.80.238",
+      "port": 1081,
+      "cc": "hk",
+      "ms": 10871,
+      "anonymity": false,
+      "hosting": false,
+      "exit": "104.28.215.69",
+      "score": 160,
+      "seen": 1795157429
+    },
+    {
+      "host": "103.119.60.219",
+      "port": 1080,
+      "cc": "id",
+      "ms": 3608,
+      "anonymity": false,
+      "hosting": false,
+      "exit": "103.119.60.219",
+      "score": 160,
+      "seen": 1795157433
+    },
+    {
+      "host": "101.36.104.239",
+      "port": 10808,
+      "cc": "jp",
+      "ms": 4479,
+      "anonymity": false,
+      "hosting": true,
+      "exit": "101.36.104.239",
+      "score": 100,
+      "seen": 1795157384
+    }
+  ]
+}

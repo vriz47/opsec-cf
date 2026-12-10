@@ -1,0 +1,519 @@
+#!/bin/bash
+# opsec - layered anonymity & opsec stack for Termux (mobile data, no wifi needed)
+set -uo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+ROOT="$(cd "$(dirname "$SELF")/.." 2>/dev/null && pwd)"
+[ -f "$ROOT/bin/chainproxy.py" ] || ROOT="$HOME/opsec"
+export OPSEC_HOME="$ROOT"
+export OPSEC_LIB="$ROOT/lib"
+BIN="$ROOT/bin"
+ETC="$ROOT/etc"
+RUN="$ROOT/run"
+LOGS="$ROOT/logs"
+PROFILES="$ROOT/profiles"
+IDENT="$ROOT/identities"
+CFG="$ETC/config.json"
+ENVFILE="$RUN/env.sh"
+
+G="\033[32m"; Y="\033[33m"; R="\033[31m"; C="\033[36m"; D="\033[2m"; B="\033[1m"; E="\033[0m"
+say()  { printf "${C}%s${E}\n" "$*"; }
+ok()   { printf "  ${G}ok${E} %s\n" "$*"; }
+warn() { printf "  ${Y}!${E} %s\n" "$*"; }
+bad()  { printf "  ${R}x${E} %s\n" "$*"; }
+die()  { printf "${R}%s${E}\n" "$*" >&2; exit 1; }
+
+mkdir -p "$ETC" "$RUN" "$LOGS" "$PROFILES" "$IDENT"
+
+cfg() { python3 "$BIN/configctl.py" get "$1"; }
+pyinit() { python3 -c "import sys;sys.path.insert(0,'$OPSEC_LIB');import chainlib;chainlib.save_cfg(chainlib.load_cfg())"; }
+
+pid_alive() { local f="$1"; [ -f "$f" ] && kill -0 "$(cat "$f" 2>/dev/null)" 2>/dev/null; }
+port_up() { python3 -c "import sys;sys.path.insert(0,'$OPSEC_LIB');import chainlib;sys.exit(0 if chainlib.port_open('$1','$2',0.7) else 1)"; }
+wait_port() {
+  local h="$1" p="$2" n="${3:-40}" i=0
+  while [ $i -lt "$n" ]; do port_up "$h" "$p" && return 0; sleep 0.5; i=$((i+1)); done
+  return 1
+}
+stop_proc() {
+  local name="$1" f="$RUN/$1.pid" i=0
+  if pid_alive "$f"; then
+    kill -TERM "$(cat "$f")" 2>/dev/null
+    while pid_alive "$f" && [ $i -lt 16 ]; do sleep 0.5; i=$((i+1)); done
+    pid_alive "$f" && kill -KILL "$(cat "$f")" 2>/dev/null
+    ok "$name stopped"
+  fi
+  rm -f "$f"
+}
+
+socks_host_port() { python3 -c "import sys;sys.path.insert(0,'$OPSEC_LIB');import chainlib;h,p=chainlib.split_hostport(chainlib.load_cfg()['listen']['socks']);print(h,p)"; }
+
+# ---------------------------------------------------------------- stack control
+prime_lane_cache() {
+  local dst="$1" f
+  [ -d "$RUN/tor/base" ] || return 0
+  for f in cached-certs cached-consensus cached-microdesc-consensus cached-descriptors; do
+    [ -f "$RUN/tor/base/$f" ] && cp -f "$RUN/tor/base/$f" "$dst/" 2>/dev/null
+  done
+  for f in "$RUN"/tor/base/cached-microdescs*; do
+    [ -e "$f" ] && cp -f "$f" "$dst/" 2>/dev/null
+  done
+  return 0
+}
+
+start_inst() {
+  local name="$1" socks="$2" torrc="$3" log="$4" sp="${2##*:}"
+  if pid_alive "$RUN/tor-$name.pid" && port_up 127.0.0.1 "$sp"; then return 0; fi
+  : > "$log"
+  setsid nohup tor -f "$torrc" >> "$log" 2>&1 &
+  echo $! > "$RUN/tor-$name.pid"
+  return 0
+}
+
+start_tor() {
+  python3 "$BIN/torctl.py" write >/dev/null || die "gagal menulis torrc"
+  local name socks control torrc data log
+  local -A ROWS=()
+  local ORDER=()
+  while IFS='|' read -r name socks control torrc data log; do
+    [ -z "$name" ] && continue
+    ROWS[$name]="$socks|$control|$torrc|$data|$log"
+    ORDER+=("$name")
+  done < <(python3 "$BIN/torctl.py" list-tsv)
+
+  # base first: it owns the directory cache
+  IFS='|' read -r socks control torrc data log <<< "${ROWS[base]}"
+  start_inst base "$socks" "$torrc" "$log"
+  say "  menunggu tor base bootstrap (1-2 menit di seluler itu normal)"
+  if python3 "$BIN/torctl.py" bootstrap --name base --timeout 180 >/dev/null 2>&1; then
+    ok "tor:base bootstrap 100%"
+  else
+    bad "tor:base gagal bootstrap - cek $LOGS/tor-base.log"; return 1
+  fi
+
+  # lanes inherit the base cache, then start staggered to be gentle on the radio
+  for name in "${ORDER[@]}"; do
+    [ "$name" = "base" ] && continue
+    IFS='|' read -r socks control torrc data log <<< "${ROWS[$name]}"
+    mkdir -p "$data"
+    prime_lane_cache "$data"
+    start_inst "$name" "$socks" "$torrc" "$log"
+    sleep 1.5
+  done
+
+  timeout 110 python3 "$BIN/torctl.py" bootstrap --all --timeout 90 >/dev/null 2>&1
+  local ready
+  ready=$(python3 -c "import sys;sys.path.insert(0,'$OPSEC_LIB');import chainlib;cfg=chainlib.load_cfg();r=[c for c in cfg['geo']['countries'] if chainlib.port_open('127.0.0.1',chainlib.lane_port(cfg,c),0.5)];print(' '.join(r) if r else 'belum ada')")
+  ok "lane siap: $ready"
+}
+
+start_chain() {
+  local rot; rot=$(cfg geo.rotate_seconds 2>/dev/null || echo 600)
+  if pid_alive "$RUN/chain.pid" && port_up 127.0.0.1 "$(cfg listen.socks | cut -d: -f2)"; then
+    ok "front-end sudah jalan"; return 0
+  fi
+  : > "$LOGS/chain.log"
+  setsid nohup python3 "$BIN/chainproxy.py" --status-file "$RUN/chain.json" --rotate "${rot:-600}" \
+    >> "$LOGS/chain.log" 2>&1 &
+  echo $! > "$RUN/chain.pid"
+  local hp; hp=$(socks_host_port)
+  wait_port $hp 30 || { bad "front-end gagal bind"; return 1; }
+  ok "front-end siap: $(cfg listen.socks)"
+}
+
+start_dns() {
+  if pid_alive "$RUN/dns.pid"; then ok "dns guard sudah jalan"; return 0; fi
+  : > "$LOGS/dns.log"
+  setsid nohup python3 "$BIN/dnsdoh.py" >> "$LOGS/dns.log" 2>&1 &
+  echo $! > "$RUN/dns.pid"
+  local hp; hp=$(python3 -c "import sys;sys.path.insert(0,'$OPSEC_LIB');import chainlib;print(chainlib.load_cfg()['listen']['dns'].replace(':',' '))")
+  wait_port ${hp%% *} ${hp##* } 20 && ok "dns guard siap: $(cfg listen.dns)" || { warn "dns guard gagal"; return 1; }
+}
+
+write_env() {
+  local s h
+  s=$(cfg listen.socks); h=$(cfg listen.http)
+  cat > "$ENVFILE" <<EOF
+# opsec environment - source this, or use: opsec run -- <cmd>
+export OPSEC_ACTIVE=1
+export ALL_PROXY="socks5h://$s"
+export all_proxy="socks5h://$s"
+export http_proxy="http://$h"
+export https_proxy="http://$h"
+export HTTP_PROXY="http://$h"
+export HTTPS_PROXY="http://$h"
+export NO_PROXY="127.0.0.1,localhost,::1"
+export no_proxy="127.0.0.1,localhost,::1"
+export TOR_SOCKS="socks5h://$s"
+EOF
+}
+
+refresh_exit() {
+  python3 - "$RUN/exit.json" "$OPSEC_LIB" <<'PY'
+import sys, json, time
+sys.path.insert(0, sys.argv[2])
+import chainlib
+cfg = chainlib.load_cfg()
+base = [{"type": "socks5", "host": "127.0.0.1",
+         "port": chainlib.split_hostport(cfg["tor"]["socks"])[1]}]
+info = {}
+for _ in range(2):
+    info = chainlib.exit_info(cfg=cfg, timeout=12)
+    if info.get("ip"):
+        break
+    time.sleep(2)
+if not info.get("ip"):
+    info = chainlib.exit_info(cfg=cfg, hops=base, timeout=12)
+info["ts"] = int(time.time())
+json.dump(info, open(sys.argv[1], "w"), indent=2)
+print(f'{info.get("ip")} {info.get("country") or ""} {info.get("asn") or ""}'.strip())
+PY
+}
+
+stack_up() {
+  [ -f "$CFG" ] || pyinit
+  start_tor || return 1
+  start_chain || return 1
+  start_dns || true
+  write_env
+  local exit; exit=$(refresh_exit)
+  ok "exit: $exit"
+  return 0
+}
+
+stack_down() {
+  stop_proc dns
+  stop_proc chain
+  local f n
+  for f in "$RUN"/tor-*.pid; do
+    [ -e "$f" ] || continue
+    n=$(basename "$f" .pid)
+    stop_proc "$n"
+  done
+  rm -f "$ENVFILE"
+  ok "stack turun; tidak ada jalur langsung yang dibuka"
+}
+
+require_up() {
+  [ -f "$ENVFILE" ] || die "stack belum aktif - jalankan: opsec up"
+  local h p; h=$(cfg listen.socks | cut -d: -f1); p=$(cfg listen.socks | cut -d: -f2)
+  port_up "$h" "$p" || die "front-end mati - fail-closed: permintaan ditolak (opsec up)"
+}
+
+# ---------------------------------------------------------------------- commands
+cmd_up() {
+  say "menyalakan stack (seluler, tanpa wifi)"
+  stack_up || die "stack gagal naik - lihat $LOGS/"
+  echo
+  python3 "$BIN/statusview.py"
+}
+
+cmd_down() { say "mematikan stack"; stack_down; }
+
+cmd_restart() { cmd_down; sleep 0.5; cmd_up; }
+
+cmd_status() { python3 "$BIN/statusview.py"; }
+
+cmd_check() { python3 "$BIN/leakcheck.py" "$@"; }
+
+cmd_newid() {
+  require_up
+  python3 "$BIN/torctl.py" newnym --all >/dev/null && ok "tor: NEWNYM di semua lane"
+  pid_alive "$RUN/chain.pid" && kill -HUP "$(cat "$RUN/chain.pid")" 2>/dev/null && ok "front-end: rotasi diminta"
+  sleep 2
+  local exit; exit=$(refresh_exit)
+  ok "exit baru: $exit"
+}
+
+cmd_test() { require_up; python3 "$BIN/fetchurl.py" "$@"; }
+
+cmd_run() {
+  [ "${1:-}" = "--" ] && shift
+  [ $# -ge 1 ] || die "usage: opsec run -- <perintah> [args...]"
+  require_up
+  # shellcheck disable=SC1090
+  source "$ENVFILE"
+  exec "$@"
+}
+
+cmd_shell() {
+  require_up
+  say "subshell ber-proxy. keluar dengan 'exit'."
+  ( source "$ENVFILE"; exec "${SHELL:-bash}" -i )
+}
+
+cmd_dns() {
+  case "${1:-status}" in
+    start) start_dns ;;
+    stop) stop_proc dns ;;
+    status)
+      local hp; hp=$(python3 -c "import sys;sys.path.insert(0,'$OPSEC_LIB');import chainlib;h,p=chainlib.split_hostport(chainlib.load_cfg()['listen']['dns']);print(h,p)")
+      port_up ${hp%% *} ${hp##* } && ok "dns guard $(cfg listen.dns) up" || warn "dns guard down"
+      ;;
+    *) die "usage: opsec dns start|stop|status" ;;
+  esac
+}
+
+cmd_geo() {
+  case "${1:-ls}" in
+    set)
+      [ -n "${2:-}" ] || die "usage: opsec geo set \"us de sg jp nl\""
+      python3 "$BIN/configctl.py" geo-set "$2" >/dev/null || die "gagal set geo"
+      python3 "$BIN/torctl.py" write-torrc >/dev/null
+      ok "geo lanes: $2"
+      warn "restart diperlukan agar lane baru hidup: opsec restart"
+      ;;
+    ls)
+      python3 - <<PY
+import sys
+sys.path.insert(0, "$OPSEC_LIB")
+import chainlib
+cfg = chainlib.load_cfg()
+print("countries:", ", ".join(cfg["geo"]["countries"]))
+print("strict:", cfg["geo"].get("strict"), "| rotate_on_connection:", cfg["geo"].get("rotate_on_connection"),
+      "| rotate_seconds:", cfg["geo"].get("rotate_seconds"))
+print("lanes:")
+for cc in cfg["geo"]["countries"]:
+    port = chainlib.lane_port(cfg, cc)
+    up = chainlib.port_open("127.0.0.1", port)
+    print(f"  {cc}  port {port}  {'up' if up else 'down'}")
+PY
+      ;;
+    test) python3 "$BIN/torctl.py" geotest ;;
+    tune)
+      if [ -n "${2:-}" ]; then python3 "$BIN/torctl.py" tune --lanes "$2"; else python3 "$BIN/torctl.py" tune; fi
+      ;;
+    rotate) cmd_newid ;;
+    *) die "usage: opsec geo set \"us de\" | ls | test | tune | rotate" ;;
+  esac
+}
+
+cmd_chain() {
+  case "${1:-show}" in
+    ls|list) python3 "$BIN/configctl.py" route-list ;;
+    show) python3 "$BIN/configctl.py" route-show ;;
+    use) [ -n "${2:-}" ] || die "usage: opsec chain use <nama>"; python3 "$BIN/configctl.py" route-use "$2" && cmd_restart ;;
+    set) [ -n "${3:-}" ] || die "usage: opsec chain set <nama> \"tor:us,socks5://1.2.3.4:1080\""; python3 "$BIN/configctl.py" route-set "$2" "$3" && cmd_restart ;;
+    *) die "usage: opsec chain ls|show|use <nama>|set <nama> <spec>" ;;
+  esac
+}
+
+cmd_pool() { python3 "$BIN/pool.py" "$@"; }
+
+tz_for() {
+  case "$1" in
+    us) echo America/New_York ;; de) echo Europe/Berlin ;; sg) echo Asia/Singapore ;;
+    jp) echo Asia/Tokyo ;; nl) echo Europe/Amsterdam ;; gb) echo Europe/London ;;
+    fr) echo Europe/Paris ;; ca) echo America/Toronto ;; au) echo Australia/Sydney ;;
+    br) echo America/Sao_Paulo ;; in) echo Asia/Kolkata ;; id) echo Asia/Jakarta ;;
+    kr) echo Asia/Seoul ;; hk) echo Asia/Hong_Kong ;; tw) echo Asia/Taipei ;;
+    ch) echo Europe/Zurich ;; se) echo Europe/Stockholm ;; no) echo Europe/Oslo ;;
+    fi) echo Europe/Helsinki ;; dk) echo Europe/Copenhagen ;; pl) echo Europe/Warsaw ;;
+    cz) echo Europe/Prague ;; at) echo Europe/Vienna ;; be) echo Europe/Brussels ;;
+    es) echo Europe/Madrid ;; it) echo Europe/Rome ;; pt) echo Europe/Lisbon ;;
+    ie) echo Europe/Dublin ;; ro) echo Europe/Bucharest ;; tr) echo Europe/Istanbul ;;
+    za) echo Africa/Johannesburg ;; mx) echo America/Mexico_City ;;
+    ar) echo America/Argentina/Buenos_Aires ;; cl) echo America/Santiago ;;
+    nz) echo Pacific/Auckland ;; th) echo Asia/Bangkok ;; my) echo Asia/Kuala_Lumpur ;;
+    ph) echo Asia/Manila ;; vn) echo Asia/Ho_Chi_Minh ;; ua) echo Europe/Kyiv ;;
+    *) echo "" ;;
+  esac
+}
+
+cmd_browser() {
+  require_up
+  local name="default" country="" extra=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --profile) name="${2:-default}"; shift 2 ;;
+      --country) country="${2:-}"; shift 2 ;;
+      --app) shift 2 ;;
+      *) extra+=("$1"); shift ;;
+    esac
+  done
+  local bin; bin=$(command -v chromium-browser || command -v chromium || true)
+  [ -n "$bin" ] || die "chromium tidak ada (pkg install chromium)"
+  local prof="$PROFILES/$name"
+  mkdir -p "$prof"
+
+  local socks tz desc
+  if [ -n "$country" ]; then
+    country=$(echo "$country" | tr 'A-Z' 'a-z')
+    python3 -c "import sys;sys.path.insert(0,'$OPSEC_LIB');import chainlib;c=chainlib.load_cfg();sys.exit(0 if '$country' in c['geo']['countries'] else 1)" \
+      || die "negara '$country' belum jadi lane (opsec geo set \"...\")"
+    socks="127.0.0.1:$(python3 -c "import sys;sys.path.insert(0,'$OPSEC_LIB');import chainlib;print(chainlib.lane_port(chainlib.load_cfg(),'$country'))")"
+    tz=$(tz_for "$country")
+    desc="lane tetap $country (tanpa rotasi)"
+  else
+    socks=$(cfg listen.socks)
+    tz="$(cfg browser.tz 2>/dev/null || echo UTC)"
+    desc="rotasi antar negara via front-end $socks"
+  fi
+  [ -n "$tz" ] || tz="UTC"
+  say "chromium -> profil '$name' | $desc | TZ=$tz | DNS remote"
+  TZ="$tz" exec "$bin" \
+    --user-data-dir="$prof" \
+    --proxy-server="socks5://$socks" \
+    --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" \
+    --force-webrtc-ip-handling-policy=disable_non_proxied_udp \
+    --webrtc-ip-handling-policy=disable_non_proxied_udp \
+    --lang="$(cfg browser.lang 2>/dev/null || echo en-US)" \
+    --no-first-run --no-default-browser-check \
+    --disable-background-networking --disable-component-update \
+    --disable-sync --disable-domain-reliability --disable-breakpad \
+    --disable-quic --metrics-recording-only --no-pings --password-store=basic \
+    "${extra[@]}"
+}
+
+cmd_killswitch() { exec bash "$BIN/killswitch.sh" "$@"; }
+
+cmd_identity() {
+  case "${1:-ls}" in
+    new)
+      local name="${2:-}" ; [ -n "$name" ] || die "usage: opsec identity new <nama>"
+      [[ "$name" =~ ^[a-z0-9_-]{2,32}$ ]] || die "nama: huruf kecil/angka/-/_ (2-32)"
+      [ -e "$IDENT/$name.json" ] && die "identitas '$name' sudah ada"
+      mkdir -p "$PROFILES/$name"
+      python3 - "$IDENT/$name.json" "$name" <<'PY'
+import json, sys, secrets, time
+path, name = sys.argv[1], sys.argv[2]
+persona = {
+    "name": name,
+    "created": int(time.time()),
+    "handle": name + str(secrets.randbelow(900) + 100),
+    "email": f"{name}.{secrets.token_hex(3)}@example.invalid",
+    "notes": "isi manual: cerita, perangkat, jam aktif, bahasa. satu identitas = satu profil browser.",
+    "chain": "default",
+}
+json.dump(persona, open(path, "w"), indent=2)
+print(json.dumps(persona, indent=2))
+PY
+      ok "identitas '$name' dibuat; profil browser: profiles/$name"
+      ;;
+    ls)
+      shopt -s nullglob
+      local found=0
+      for f in "$IDENT"/*.json; do
+        found=1
+        python3 -c 'import json,sys;p=json.load(open(sys.argv[1]));print("  %-16s %-20s %s" % (p["name"], p["handle"], p["email"]))' "$f"
+      done
+      [ $found -eq 1 ] || warn "belum ada identitas (opsec identity new <nama>)"
+      ;;
+    rm)
+      local name="${2:-}"; [ -n "$name" ] || die "usage: opsec identity rm <nama>"
+      rm -f "$IDENT/$name.json"
+      [ -d "$PROFILES/$name" ] && python3 - "$PROFILES/$name" <<'PY'
+import os, shutil, sys
+shutil.rmtree(sys.argv[1], ignore_errors=True)
+PY
+      ok "identitas '$name' dihapus"
+      ;;
+    *) die "usage: opsec identity new|ls|rm" ;;
+  esac
+}
+
+cmd_wipe() {
+  local all=0
+  [ "${1:-}" = "--all" ] && all=1
+  python3 - "$ROOT" "$all" <<'PY'
+import os, sys, random, shutil
+root, all_flag = sys.argv[1], sys.argv[2] == "1"
+def shred(path):
+    try:
+        size = os.path.getsize(path)
+        with open(path, "r+b", buffering=0) as fh:
+            for _ in range(2):
+                fh.seek(0); fh.write(os.urandom(size))
+            fh.flush(); os.fsync(fh.fileno())
+    except Exception:
+        pass
+    try: os.unlink(path)
+    except Exception: pass
+targets = [os.path.join(root, "logs"), os.path.join(root, "run")]
+if all_flag:
+    targets += [os.path.join(root, "profiles")]
+for t in targets:
+    if os.path.isdir(t):
+        for base, _dirs, files in os.walk(t):
+            for f in files:
+                shred(os.path.join(base, f))
+print("shredded:", ", ".join(os.path.basename(t) for t in targets))
+if all_flag:
+    print("profiles dikosongkan - identitas JSON tetap ada di identities/")
+PY
+}
+
+cmd_doctor() {
+  echo -e "${B}opsec doctor${E}"
+  for t in tor python3 curl dig chromium-browser; do
+    printf "  %-16s" "$t"; command -v "$t" >/dev/null && echo ok || echo "MISSING"
+  done
+  printf "  %-16s" "root/su"; su -c 'id -u' 2>/dev/null | grep -qx 0 && echo ok || echo "no"
+  printf "  %-16s" "iptables"; [ -x /system/bin/iptables ] && echo ok || echo "MISSING"
+  printf "  %-16s" "seluler"; ip -4 route 2>/dev/null | grep -qE 'default|rmnet' && echo "jalur data aktif" || echo "cek koneksi"
+  echo
+  python3 "$BIN/statusview.py"
+}
+
+usage() {
+  cat <<'EOF'
+opsec - lapisan anonimitas & keamanan operasional (Termux, data seluler)
+
+  opsec up                     nyalakan tor + front-end + dns guard
+  opsec down                   matikan semuanya
+  opsec restart                restart bersih
+  opsec status                 satu layar kondisi
+  opsec check [--geo]          audit kebocoran berlapis
+  opsec newid                  ganti sirkuit tor + rotasi negara
+  opsec test <url>             request lewat rantai, lihat jejaknya
+  opsec run -- <cmd>           jalankan perintah di dalam rantai (fail-closed)
+  opsec shell                  subshell ber-proxy
+
+  opsec geo set "us de sg"     pilih negara exit (lane per negara)
+  opsec geo ls                 daftar lane + status
+  opsec geo test               uji tiap lane benar-benar keluar di negaranya
+  opsec geo rotate             sama dengan newid
+
+  opsec chain ls               daftar route
+  opsec chain set <n> <spec>   contoh: "tor:us,socks5://1.2.3.4:1080"
+  opsec chain use <n>          aktifkan route
+
+  opsec pool refresh           ambil kandidat proxy publik
+  opsec pool probe             uji kandidat lewat tor, simpan yang sehat
+  opsec pool list [--country]  lihat pool
+  opsec pool compose --countries us,sg
+                               rangkai rantai multi-negara
+
+  opsec browser [--profile n]  chromium terisolasi + proxy + DNS remote
+  opsec killswitch on --pkg X  firewall per-app (root, auto-restore)
+  opsec killswitch off|status
+  opsec identity new|ls|rm     persona terpisah
+  opsec wipe [--all]           hapus jejak sesi
+  opsec doctor                 cek dependensi
+
+catatan: semua perintah yang menembak jaringan lewat front-end; tidak ada fallback langsung.
+EOF
+}
+
+case "${1:-}" in
+  up) shift; cmd_up "$@" ;;
+  down) shift; cmd_down "$@" ;;
+  restart) shift; cmd_restart "$@" ;;
+  status) shift; cmd_status "$@" ;;
+  check|audit) shift; cmd_check "$@" ;;
+  newid|rotate) shift; cmd_newid "$@" ;;
+  test) shift; cmd_test "$@" ;;
+  run) shift; cmd_run "$@" ;;
+  shell) shift; cmd_shell "$@" ;;
+  dns) shift; cmd_dns "$@" ;;
+  geo) shift; cmd_geo "$@" ;;
+  chain) shift; cmd_chain "$@" ;;
+  pool) shift; cmd_pool "$@" ;;
+  browser) shift; cmd_browser "$@" ;;
+  killswitch|ks) shift; cmd_killswitch "$@" ;;
+  identity) shift; cmd_identity "$@" ;;
+  wipe) shift; cmd_wipe "$@" ;;
+  doctor) shift; cmd_doctor "$@" ;;
+  ""|-h|--help|help) usage ;;
+  *) die "perintah tidak dikenal: $1 (opsec help)" ;;
+esac
